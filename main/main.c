@@ -47,16 +47,16 @@ static const uint8_t s_node_id = NODE_DRONE;
 
 #define DRONE_ACTUATOR_MODE       1
 #define DRONE_GROUND_TEST_ONLY    1
-#define SERVO_MIN_US              500
+#define SERVO_MIN_US              450
 #define SERVO_MAX_US              2500
 #define SERVO_STARTUP_GAP_MS      250
 #define SERVO_DROP_HOLD_MS        1000
 #define SERVO_PWM_HZ              50
 #define SERVO_PWM_BITS            14
 
-#define MAIN_FRESH_MS             250
-#define PANTRY_FRESH_MS           250
-#define STATUS_INTERVAL_MS        30000
+#define MAIN_FRESH_MS             1000
+#define PANTRY_FRESH_MS           1000
+#define STATUS_INTERVAL_MS        5000
 #define TX_ERROR_LOG_MS          10000
 #define SERVO_TASK_POLL_MS        5
 #define LORA_FREQ_HZ              433000000UL
@@ -89,6 +89,103 @@ _Static_assert(DRONE_UNIT_ID >= 1 && DRONE_UNIT_ID <= 3, "ID Drone tidak valid")
 _Static_assert(SLOT_COUNT == 6, "Protokol trial memakai enam slot");
 
 static const char *TAG = "DRONE";
+
+/* Trial diagnostik ring 1->2->5->1. Semua node harus memakai format 3 byte lama.
+ * Ubah satu parameter pada satu waktu; mode diagnostik default menolak pick/drop.
+ * Putus suplai aktuator dan nonaktifkan propeller/ESC selama pengukuran. */
+#define RING_DIAG_ONLY        0
+#define RING_GUARD_MS         5U
+#define RING_TX_TIMEOUT_MS   20U
+
+typedef struct {
+    uint32_t rx, accepted, last_ms, max_gap_ms;
+    int16_t rssi;
+    float snr;
+} ring_diag_peer_t;
+static portMUX_TYPE s_diag_mux = portMUX_INITIALIZER_UNLOCKED;
+static ring_diag_peer_t s_diag_peer[6];
+static uint32_t s_diag_crc, s_diag_len, s_diag_other;
+static uint32_t s_diag_tx_ok, s_diag_tx_fail, s_diag_tx_last_us, s_diag_tx_max_us;
+
+static bool diag_rx(const lora_packet_t *p)
+{
+    bool ok = false;
+    portENTER_CRITICAL(&s_diag_mux);
+    if (!p->crc_ok) s_diag_crc++;
+    else if (p->len != 3) s_diag_len++;
+    else if (p->data[0] < 1 || p->data[0] > 5) s_diag_other++;
+    else {
+        ring_diag_peer_t *d = &s_diag_peer[p->data[0]];
+        d->rx++;
+        d->rssi = p->rssi;
+        d->snr = p->snr;
+        ok = true;
+    }
+    portEXIT_CRITICAL(&s_diag_mux);
+    return ok;
+}
+
+static void diag_accept(uint8_t id)
+{
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    portENTER_CRITICAL(&s_diag_mux);
+    ring_diag_peer_t *d = &s_diag_peer[id];
+    if (d->accepted) {
+        uint32_t gap = now - d->last_ms;
+        if (gap > d->max_gap_ms) d->max_gap_ms = gap;
+    }
+    d->accepted++;
+    d->last_ms = now;
+    portEXIT_CRITICAL(&s_diag_mux);
+}
+
+static esp_err_t ring_send(lora_t *radio, const uint8_t *pkt, size_t len)
+{
+    /* Tambahan satu tick: delay nominal tidak kurang dari nilai guard.
+     * Delay dilakukan sebelum TX, bukan busy wait, agar task RX/timer dapat berjalan. */
+    if (RING_GUARD_MS) vTaskDelay(pdMS_TO_TICKS(RING_GUARD_MS) + 1);
+    int64_t start = esp_timer_get_time();
+    esp_err_t err = lora_send(radio, pkt, len, RING_TX_TIMEOUT_MS);
+    uint32_t elapsed = (uint32_t)(esp_timer_get_time() - start);
+    portENTER_CRITICAL(&s_diag_mux);
+    if (err == ESP_OK) s_diag_tx_ok++; else s_diag_tx_fail++;
+    s_diag_tx_last_us = elapsed;
+    if (elapsed > s_diag_tx_max_us) s_diag_tx_max_us = elapsed;
+    portEXIT_CRITICAL(&s_diag_mux);
+    return err;
+}
+
+static void diag_report(uint8_t self)
+{
+    ring_diag_peer_t peer[6];
+    uint32_t crc, len, other, txok, txfail, txlast, txmax;
+    portENTER_CRITICAL(&s_diag_mux);
+    for (int i = 0; i < 6; i++) peer[i] = s_diag_peer[i];
+    crc = s_diag_crc; len = s_diag_len; other = s_diag_other;
+    txok = s_diag_tx_ok; txfail = s_diag_tx_fail;
+    txlast = s_diag_tx_last_us; txmax = s_diag_tx_max_us;
+    portEXIT_CRITICAL(&s_diag_mux);
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    ESP_LOGI(TAG, "RADIO: tx_ok=%lu tx_fail=%lu tx_last=%lu us tx_max=%lu us crc=%lu bad_len=%lu other=%lu",
+             (unsigned long)txok, (unsigned long)txfail, (unsigned long)txlast,
+             (unsigned long)txmax, (unsigned long)crc, (unsigned long)len, (unsigned long)other);
+    const uint8_t ids[] = {1, 2, 5};
+    for (unsigned i = 0; i < sizeof(ids)/sizeof(ids[0]); i++) {
+        uint8_t id = ids[i];
+        if (id == self) continue;
+        const ring_diag_peer_t *d = &peer[id];
+        if (!d->accepted) {
+            ESP_LOGI(TAG, "RX%u: raw=%lu valid=0 age=NA max_gap=NA RSSI=%d SNR=%.1f",
+                     (unsigned)id, (unsigned long)d->rx, (int)d->rssi, (double)d->snr);
+        } else {
+            ESP_LOGI(TAG, "RX%u: raw=%lu valid=%lu age=%lu ms max_gap=%lu ms RSSI=%d SNR=%.1f",
+                     (unsigned)id, (unsigned long)d->rx, (unsigned long)d->accepted,
+                     (unsigned long)(now - d->last_ms), (unsigned long)d->max_gap_ms,
+                     (int)d->rssi, (double)d->snr);
+        }
+    }
+}
+
 static const int s_servo_pins[SLOT_COUNT] = {
     PIN_SERVO_1, PIN_SERVO_2, PIN_SERVO_3,
     PIN_SERVO_4, PIN_SERVO_5, PIN_SERVO_6
@@ -101,12 +198,12 @@ typedef struct {
 } servo_cal_t;
 
 static const servo_cal_t s_servo_cal[SLOT_COUNT] = {
-    {1850, 1250, 2400},
-    {1050, 500, 1725},
-    {1250, 550, 1800},
-    {1200, 525, 1825},
-    {1275, 675, 1950},
-    {1300, 600, 1925}
+    {1850, 1200, 2400},
+    {1050,  450, 1725},
+    {1250,  500, 1800},
+    {1200,  525, 1825},
+    {1275,  675, 1950},
+    {1300,  580, 1925}
 };
 
 static bool s_ledc_ready[SLOT_COUNT];
@@ -476,7 +573,7 @@ static void reply_node5(void)
         (uint8_t)(ack | (DRONE_UNIT_ID << 4) | ((packed >> 8) & 0x0Fu)),
         (uint8_t)(packed & 0xFFu)
     };
-    esp_err_t err = lora_send(s_radio, pkt, PKT_LEN, 0);
+    esp_err_t err = ring_send(s_radio, pkt, PKT_LEN);
     if (err == ESP_OK) {
         s_tx_drone++;
         if (s_tx_error_active && s_tx_error_notified) {
@@ -501,7 +598,7 @@ static void on_rx(lora_t *radio, const lora_packet_t *p, void *ctx)
 {
     (void)radio;
     (void)ctx;
-    if (!p->crc_ok || p->len != PKT_LEN) return;
+    if (!diag_rx(p)) return;
     const uint8_t node = p->data[0];
     const uint8_t b1 = p->data[1];
     const uint8_t b2 = p->data[2];
@@ -526,6 +623,7 @@ static void on_rx(lora_t *radio, const lora_packet_t *p, void *ctx)
                      target == DRONE_UNIT_ID ? "AKTIF" : "NONAKTIF");
         }
         s_rx_main++;
+        diag_accept(NODE_MAIN);
         if (cmd == CMD_NONE) {
             if (!s_seq_seen || (uint8_t)(b2 - s_last_seq) < 128) { s_seq_seen = true; s_last_seq = b2; }
             return;
@@ -534,7 +632,7 @@ static void on_rx(lora_t *radio, const lora_packet_t *p, void *ctx)
         uint8_t delta = (uint8_t)(b2 - s_last_seq);
         if (delta == 0 || delta >= 128) return;
         s_last_seq = b2;
-        if (target == DRONE_UNIT_ID && (cmd == CMD_MAIN1 || cmd == CMD_MAIN2)) {
+        if (!RING_DIAG_ONLY && target == DRONE_UNIT_ID && (cmd == CMD_MAIN1 || cmd == CMD_MAIN2)) {
             s_pending_cmd = cmd;
             s_pending_cmd_us = now;
         }
@@ -550,6 +648,7 @@ static void on_rx(lora_t *radio, const lora_packet_t *p, void *ctx)
     uint8_t toggle = b2 >> 7;
     uint8_t event = (uint8_t)(b2 & 0x0Fu);
     if (red > 6 || green > 6 || landed > 1 || event > 12) return;
+    diag_accept(NODE_PANTRY);
 
     bool docked = landed == 1;
     bool changed = !s_has_pantry || docked != s_docked;
@@ -565,7 +664,7 @@ static void on_rx(lora_t *radio, const lora_packet_t *p, void *ctx)
     if (changed) {
         ESP_LOGI(TAG, "DOCK: %s (laporan Pantry)", docked ? "MENDARAT" : "LEPAS");
     }
-    if (docked || event == 0) handle_pick_event(red, green, event, toggle);
+    if (!RING_DIAG_ONLY && (docked || event == 0)) handle_pick_event(red, green, event, toggle);
 
     if (s_pending_cmd == CMD_MAIN1 || s_pending_cmd == CMD_MAIN2) {
         uint8_t cmd = s_pending_cmd;
@@ -596,6 +695,7 @@ static void status_task(void *arg)
     (void)arg;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(STATUS_INTERVAL_MS));
+        diag_report(NODE_DRONE);
         char slots[SLOT_COUNT + 1];
         slots_to_text(slots);
         uint8_t counts[PAYLOAD_CUBE + 1] = {0};
@@ -617,6 +717,7 @@ static void status_task(void *arg)
 
 void app_main(void)
 {
+    ESP_LOGI(TAG, "RING DIAG=%d guard=%u ms TX timeout=%u ms", RING_DIAG_ONLY, (unsigned)RING_GUARD_MS, (unsigned)RING_TX_TIMEOUT_MS);
     s_drop_queue = xQueueCreate(8, sizeof(uint8_t));
     configASSERT(s_drop_queue);
     s_servo_mutex = xSemaphoreCreateMutex();
@@ -631,6 +732,7 @@ void app_main(void)
     cfg.cr = LORA_CR_4_5;
     cfg.preamble_len = 6;
     cfg.crc = true;
+    cfg.keep_crc_error_packets = true; /* CRC rusak hanya dihitung, tidak diproses. */
     cfg.header_mode = LORA_HEADER_IMPLICIT;
     cfg.implicit_payload_len = PKT_LEN;
     cfg.ldro = LORA_LDRO_OFF;
@@ -638,7 +740,7 @@ void app_main(void)
 
     ESP_ERROR_CHECK(lora_begin(&cfg, &s_radio));
     ESP_LOGW(TAG, "Uji meja tanpa payload, linkage, propeller, dan ESC aktif; kalibrasi individual enam servo");
-    esp_err_t servo_err = servo_init();
+    esp_err_t servo_err = RING_DIAG_ONLY ? ESP_OK : servo_init();
     if (servo_err != ESP_OK) {
         servo_stop_all();
         ESP_LOGE(TAG, "Inisialisasi servo gagal: %s; ring tidak dimulai", esp_err_to_name(servo_err));
@@ -647,7 +749,7 @@ void app_main(void)
     ESP_ERROR_CHECK(lora_start_receive(s_radio, on_rx, NULL));
     configASSERT(xTaskCreate(drop_task, "drone_drop", 4096, NULL, 5, NULL) == pdPASS);
     configASSERT(xTaskCreate(status_task, "drone_status", 3072, NULL, 2, NULL) == pdPASS);
-    ESP_LOGI(TAG, "SIAP: Drone V5.4 Node 5, ring 1->2->5->1, servo=%s, LoRa=%.0f mW",
-             DRONE_ACTUATOR_MODE ? "UJI FISIK" : "VIRTUAL", (double)LORA_TX_POWER_MW);
+    ESP_LOGI(TAG, "SIAP: Drone V5.5 RING-DIAG Node 5, ring 1->2->5->1, servo=%s, LoRa=%.0f mW",
+             RING_DIAG_ONLY ? "OFF (DIAG)" : DRONE_ACTUATOR_MODE ? "UJI FISIK" : "VIRTUAL", (double)LORA_TX_POWER_MW);
     ESP_LOGI(TAG, "Mode Pantry merah/hijau; Ball/Cube menunggu PRS Ice/Oven");
 }
