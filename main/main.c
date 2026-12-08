@@ -8,6 +8,7 @@
 #include "freertos/task.h"
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "easy_gpio.h"
 #include "driver/ledc.h"
@@ -54,19 +55,27 @@ static const uint8_t s_node_id = NODE_DRONE;
 #define SERVO_PWM_HZ              50
 #define SERVO_PWM_BITS            14
 
-#define MAIN_FRESH_MS             1000
-#define PANTRY_FRESH_MS           1000
+#define MAIN_FRESH_MS             2000
+#define PANTRY_FRESH_MS           2000
 #define STATUS_INTERVAL_MS        5000
 #define TX_ERROR_LOG_MS          10000
 #define SERVO_TASK_POLL_MS        5
 #define LORA_FREQ_HZ              433000000UL
-#define LORA_TX_POWER_MW          9.0f
+#define LORA_TX_POWER_MW          50.0f
 
 #define CMD_NONE                  0
 #define CMD_MAIN1                 1
 #define CMD_MAIN2                 2
 #define CMD_SW_DRONE              5
 #define CMD_SW_CAM                6
+#define CMD_RESET_PRS             7
+#define CMD_DROP_ALL1             8
+#define CMD_DROP_ALL2             9
+#define CMD_BATCH_2               10
+#define CMD_BATCH_3               11
+#define CMD_BATCH_4               12
+#define CMD_BATCH_5               13
+#define CMD_BATCH_6               14
 
 #define PAYLOAD_EMPTY             0
 #define PAYLOAD_RED               1
@@ -90,12 +99,11 @@ _Static_assert(SLOT_COUNT == 6, "Protokol trial memakai enam slot");
 
 static const char *TAG = "DRONE";
 
-/* Trial diagnostik ring 1->2->5->1. Semua node memakai format 3 byte.
- * Ubah satu parameter pada satu waktu; mode diagnostik default menolak pick/drop.
- * Putus suplai aktuator dan nonaktifkan propeller/ESC selama pengukuran. */
+/* Trial stabilisasi ring 1->2->5->1 (SF7, BW 250K, Explicit Header, 50 mW).
+ * Semua node memakai format 3 byte yang sama. */
 #define RING_DIAG_ONLY        0
-#define RING_GUARD_MS         5U
-#define RING_TX_TIMEOUT_MS   20U
+#define RING_GUARD_MS         4U
+#define RING_TX_TIMEOUT_MS   35U
 
 typedef struct {
     uint32_t rx, accepted, last_ms, max_gap_ms;
@@ -208,10 +216,14 @@ static const servo_cal_t s_servo_cal[SLOT_COUNT] = {
     {1850, 1200, 2400},
     {1050,  450, 1725},
     {1250,  500, 1800},
-    {1200,  525, 1825},
+    {1200,  540, 1825},
     {1275,  675, 1950},
     {1300,  580, 1925}
 };
+
+/* Vektor eksak segi enam (0, 60, 120, 180, 240, 300 derajat) untuk CoG: D^2 = X^2 + 3*Y^2 */
+static const int32_t s_hex_x[SLOT_COUNT] = { 2,  1, -1, -2, -1,  1 };
+static const int32_t s_hex_y[SLOT_COUNT] = { 0,  1,  1,  0, -1, -1 };
 
 static bool s_ledc_ready[SLOT_COUNT];
 static lora_t *s_radio;
@@ -236,6 +248,8 @@ static bool s_event_seen;
 static bool s_ack_valid;
 static uint8_t s_ack_toggle;
 
+static bool s_reset_pending;
+static bool s_rx_dock_servo_pending;
 static bool s_rx_pick_pending;
 static uint8_t s_rx_pick_red;
 static uint8_t s_rx_pick_green;
@@ -396,14 +410,43 @@ static esp_err_t servo_init(void)
         err = ledc_channel_config(&channel);
         if (err != ESP_OK) return err;
         s_ledc_ready[i] = true;
-        err = servo_write(i, s_servo_cal[i].default_us);
+        err = servo_write(i, s_servo_cal[i].pick_us);
         if (err != ESP_OK) return err;
-        ESP_LOGI(TAG, "SERVO %u GPIO%d: DEFAULT=%u PICK=%u DROP=%u us", i + 1, s_servo_pins[i],
+        ESP_LOGI(TAG, "SERVO %u GPIO%d: DEFAULT=%u PICK=%u DROP=%u us (awal=PICK)", i + 1, s_servo_pins[i],
                  (unsigned)s_servo_cal[i].default_us, (unsigned)s_servo_cal[i].pick_us,
                  (unsigned)s_servo_cal[i].drop_us);
         vTaskDelay(pdMS_TO_TICKS(SERVO_STARTUP_GAP_MS));
     }
     return ESP_OK;
+}
+
+static void move_empty_slots_to_default_on_dock(void)
+{
+    if (RING_DIAG_ONLY || !DRONE_ACTUATOR_MODE) return;
+
+    unsigned moved = 0;
+    for (unsigned i = 0; i < SLOT_COUNT; ++i) {
+        bool move_this;
+        portENTER_CRITICAL(&s_mux);
+        move_this = !s_servo_fault && s_docked &&
+                    (s_slots[i] == PAYLOAD_EMPTY) && !s_releasing[i];
+        portEXIT_CRITICAL(&s_mux);
+
+        if (!move_this) continue;
+
+        esp_err_t err = servo_write(i, s_servo_cal[i].default_us);
+        if (err != ESP_OK) {
+            portENTER_CRITICAL(&s_mux);
+            s_servo_fault = true;
+            portEXIT_CRITICAL(&s_mux);
+            ESP_LOGE(TAG, "Servo slot %u gagal ke DEFAULT saat dock: %s", i + 1, esp_err_to_name(err));
+            return;
+        }
+        moved++;
+    }
+    if (moved > 0) {
+        ESP_LOGI(TAG, "DOCK SERVO: %u slot kosong bergerak ke posisi DEFAULT", moved);
+    }
 }
 
 static void handle_pick_event(uint8_t red, uint8_t green, uint8_t event, uint8_t toggle)
@@ -475,12 +518,52 @@ static bool drop_allowed(int64_t now)
     return allowed;
 }
 
-static void start_drop(uint8_t cmd)
+/* Pilih subset `want` slot dari `elig_mask` yang menghasilkan sisa beban paling seimbang */
+static uint8_t pick_balanced_drop_mask(uint8_t occ_mask, uint8_t elig_mask, unsigned want)
 {
+    uint8_t best_mask = 0;
+    int32_t best_cost = INT32_MAX;
+
+    for (uint8_t sub = 1; sub < (1u << SLOT_COUNT); ++sub) {
+        if ((sub & elig_mask) != sub) continue;
+        unsigned cnt = 0;
+        for (unsigned i = 0; i < SLOT_COUNT; ++i) {
+            if (sub & (1u << i)) cnt++;
+        }
+        if (cnt != want) continue;
+
+        uint8_t rem = (uint8_t)(occ_mask & (uint8_t)~sub);
+        int32_t sx = 0, sy = 0;
+        for (unsigned i = 0; i < SLOT_COUNT; ++i) {
+            if (rem & (1u << i)) {
+                sx += s_hex_x[i];
+                sy += s_hex_y[i];
+            }
+        }
+        int32_t cost = sx * sx + 3 * sy * sy;
+        if (cost < best_cost) {
+            best_cost = cost;
+            best_mask = sub;
+        }
+    }
+    return best_mask;
+}
+
+static void start_drop(uint8_t drop_code)
+{
+    uint8_t cmd = (uint8_t)(drop_code >> 4);
+    bool code_red = ((drop_code >> 2) & 1u) != 0;
+    bool is_batch = (cmd >= CMD_BATCH_2 && cmd <= CMD_BATCH_6);
+    bool drop_all = (cmd == CMD_DROP_ALL1 || cmd == CMD_DROP_ALL2);
+    unsigned req_count = drop_all ? SLOT_COUNT :
+                         is_batch ? (unsigned)(cmd - CMD_BATCH_2 + 2) : 1u;
+
+    bool is_red = is_batch ? code_red : (cmd == CMD_MAIN2 || cmd == CMD_DROP_ALL2);
     int64_t now = esp_timer_get_time();
     uint8_t payload;
+
     portENTER_CRITICAL(&s_mux);
-    payload = (cmd == CMD_MAIN1) ?
+    payload = !is_red ?
               (s_payload_family == PAYLOAD_FAMILY_PANTRY ? PAYLOAD_GREEN : PAYLOAD_BALL) :
               (s_payload_family == PAYLOAD_FAMILY_PANTRY ? PAYLOAD_RED : PAYLOAD_CUBE);
     portEXIT_CRITICAL(&s_mux);
@@ -489,12 +572,16 @@ static void start_drop(uint8_t cmd)
         portENTER_CRITICAL(&s_mux);
         s_drops_rejected++;
         portEXIT_CRITICAL(&s_mux);
-        ESP_LOGW(TAG, "DROP ONE %s ditolak: dock, status LoRa, atau riwayat landing belum aman", payload_name(payload));
+        ESP_LOGW(TAG, "DROP %s %s ditolak: dock, status LoRa, atau riwayat landing belum aman",
+                 drop_all ? "ALL" : is_batch ? "BATCH" : "ONE", payload_name(payload));
         return;
     }
 
-    int selected = -1;
+    bool matched[SLOT_COUNT] = {false};
+    unsigned match_count = 0;
+    int first_slot = -1;
     bool busy = false;
+
     portENTER_CRITICAL(&s_mux);
     if (s_servo_fault || s_active_id != DRONE_UNIT_ID || s_docked || s_pantry_event_pending) {
         portEXIT_CRITICAL(&s_mux);
@@ -507,11 +594,26 @@ static void start_drop(uint8_t cmd)
         }
     }
     if (!busy) {
+        uint8_t occ_mask = 0;
+        uint8_t elig_mask = 0;
+        unsigned elig_cnt = 0;
         for (unsigned i = 0; i < SLOT_COUNT; ++i) {
+            if (s_slots[i] != PAYLOAD_EMPTY) occ_mask |= (uint8_t)(1u << i);
             if (s_slots[i] == payload && !s_releasing[i]) {
-                selected = (int)i;
-                s_releasing[i] = true;
-                break;
+                elig_mask |= (uint8_t)(1u << i);
+                elig_cnt++;
+            }
+        }
+        if (elig_cnt > 0) {
+            unsigned want = (req_count < elig_cnt) ? req_count : elig_cnt;
+            uint8_t chosen = drop_all ? elig_mask : pick_balanced_drop_mask(occ_mask, elig_mask, want);
+            for (unsigned i = 0; i < SLOT_COUNT; ++i) {
+                if (chosen & (1u << i)) {
+                    matched[i] = true;
+                    s_releasing[i] = true;
+                    if (first_slot < 0) first_slot = (int)i;
+                    match_count++;
+                }
             }
         }
     }
@@ -521,53 +623,74 @@ static void start_drop(uint8_t cmd)
         ESP_LOGW(TAG, "Perintah ditolak: servo masih menjalankan siklus uji");
         return;
     }
-    if (selected < 0) {
+    if (match_count == 0) {
         portENTER_CRITICAL(&s_mux);
         s_drops_rejected++;
         portEXIT_CRITICAL(&s_mux);
-        ESP_LOGW(TAG, "DROP ONE %s ditolak: tidak ada slot yang sesuai", payload_name(payload));
+        ESP_LOGW(TAG, "DROP %s %s ditolak: tidak ada slot yang sesuai",
+                 drop_all ? "ALL" : is_batch ? "BATCH" : "ONE", payload_name(payload));
         return;
     }
 
     if (!DRONE_ACTUATOR_MODE) {
         portENTER_CRITICAL(&s_mux);
         if (s_servo_fault || s_active_id != DRONE_UNIT_ID || s_docked || s_pantry_event_pending) {
-            s_releasing[selected] = false;
+            for (unsigned i = 0; i < SLOT_COUNT; ++i) {
+                if (matched[i]) s_releasing[i] = false;
+            }
             portEXIT_CRITICAL(&s_mux);
             return;
         }
-        s_slots[selected] = PAYLOAD_EMPTY;
-        s_releasing[selected] = false;
-        s_drops_ok++;
+        for (unsigned i = 0; i < SLOT_COUNT; ++i) {
+            if (matched[i]) {
+                s_slots[i] = PAYLOAD_EMPTY;
+                s_releasing[i] = false;
+                s_drops_ok++;
+            }
+        }
         portEXIT_CRITICAL(&s_mux);
 
         char slots[SLOT_COUNT + 1];
         slots_to_text(slots);
-        ESP_LOGI(TAG, "DROP VIRTUAL: %s dari slot %d, magazine=%s", payload_name(payload), selected + 1, slots);
+        ESP_LOGI(TAG, "DROP %s VIRTUAL: %s (%u slot), magazine=%s",
+                 drop_all ? "ALL" : is_batch ? "BATCH" : "ONE",
+                 payload_name(payload), match_count, slots);
         return;
     }
 
     if (!drop_allowed(esp_timer_get_time())) {
         portENTER_CRITICAL(&s_mux);
-        s_releasing[selected] = false;
+        for (unsigned i = 0; i < SLOT_COUNT; ++i) {
+            if (matched[i]) s_releasing[i] = false;
+        }
         portEXIT_CRITICAL(&s_mux);
         return;
     }
 
-    esp_err_t err = servo_write((unsigned)selected, (unsigned)s_servo_cal[selected].drop_us);
-    if (err != ESP_OK) {
-        portENTER_CRITICAL(&s_mux);
-        s_releasing[selected] = false;
-        s_servo_fault = true;
-        s_drops_rejected++;
-        portEXIT_CRITICAL(&s_mux);
-        ESP_LOGE(TAG, "PWM uji slot %d gagal: %s", selected + 1, esp_err_to_name(err));
-        return;
+    for (unsigned i = 0; i < SLOT_COUNT; ++i) {
+        if (!matched[i]) continue;
+        esp_err_t err = servo_write(i, (unsigned)s_servo_cal[i].drop_us);
+        if (err != ESP_OK) {
+            portENTER_CRITICAL(&s_mux);
+            for (unsigned j = i; j < SLOT_COUNT; ++j) {
+                if (matched[j]) s_releasing[j] = false;
+            }
+            s_servo_fault = true;
+            s_drops_rejected++;
+            portEXIT_CRITICAL(&s_mux);
+            ESP_LOGE(TAG, "PWM uji slot %u gagal: %s", i + 1, esp_err_to_name(err));
+            return;
+        }
+        s_servo_return_us[i] = esp_timer_get_time() + (int64_t)SERVO_DROP_HOLD_MS * 1000;
     }
 
-    s_servo_return_us[selected] = esp_timer_get_time() + (int64_t)SERVO_DROP_HOLD_MS * 1000;
-    ESP_LOGI(TAG, "DROP UJI SERVO: %s slot %d, PWM=%u us (tanpa payload)",
-             payload_name(payload), selected + 1, (unsigned)s_servo_cal[selected].drop_us);
+    if (drop_all || is_batch) {
+        ESP_LOGI(TAG, "DROP %s UJI SERVO: %s (%u slot serentak ke DROP, tanpa payload)",
+                 drop_all ? "ALL" : "BATCH", payload_name(payload), match_count);
+    } else {
+        ESP_LOGI(TAG, "DROP UJI SERVO: %s slot %d, PWM=%u us (tanpa payload)",
+                 payload_name(payload), first_slot + 1, (unsigned)s_servo_cal[first_slot].drop_us);
+    }
 }
 
 static void service_servo_returns(void)
@@ -677,9 +800,14 @@ static void on_rx(lora_t *radio, const lora_packet_t *p, void *ctx)
     const int64_t now = esp_timer_get_time();
 
     if (node == NODE_MAIN) {
-        uint8_t target = b1 & 0x0F;
+        uint8_t low = b1 & 0x0Fu;
         uint8_t cmd = b1 >> 4;
-        if (target < 1 || target > 3 || cmd > CMD_SW_CAM) return;
+        if (cmd > CMD_BATCH_6) return;
+        bool is_batch = (cmd >= CMD_BATCH_2 && cmd <= CMD_BATCH_6);
+        if (is_batch && (low & 0x08u) != 0) return;
+        uint8_t target = is_batch ? (uint8_t)(low & 0x03u) : low;
+        if (target < 1 || target > 3) return;
+        bool is_red = is_batch && (((low >> 2) & 1u) != 0);
 
         bool changed;
         portENTER_CRITICAL(&s_mux);
@@ -712,11 +840,21 @@ static void on_rx(lora_t *radio, const lora_packet_t *p, void *ctx)
         if (delta == 0 || delta >= 128) return;
         s_last_seq = b2;
 
-        if (!RING_DIAG_ONLY && target == DRONE_UNIT_ID && (cmd == CMD_MAIN1 || cmd == CMD_MAIN2)) {
-            portENTER_CRITICAL(&s_mux);
-            s_pending_cmd = cmd;
-            s_pending_cmd_us = now;
-            portEXIT_CRITICAL(&s_mux);
+        if (!RING_DIAG_ONLY && target == DRONE_UNIT_ID) {
+            if (cmd == CMD_RESET_PRS) {
+                portENTER_CRITICAL(&s_mux);
+                s_pending_cmd = CMD_NONE;
+                s_reset_pending = true;
+                portEXIT_CRITICAL(&s_mux);
+                if (s_drop_task) xTaskNotifyGive(s_drop_task);
+            } else if (cmd == CMD_MAIN1 || cmd == CMD_MAIN2 ||
+                       cmd == CMD_DROP_ALL1 || cmd == CMD_DROP_ALL2 || is_batch) {
+                uint8_t code = (uint8_t)((cmd << 4) | (is_red ? 0x04u : 0x00u));
+                portENTER_CRITICAL(&s_mux);
+                s_pending_cmd = code;
+                s_pending_cmd_us = now;
+                portEXIT_CRITICAL(&s_mux);
+            }
         }
         return;
     }
@@ -746,10 +884,12 @@ static void on_rx(lora_t *radio, const lora_packet_t *p, void *ctx)
 
     bool docked = (landed == 1);
     bool changed;
-    uint8_t pending_drop_cmd = CMD_NONE;
+    bool newly_docked;
+    uint8_t pending_drop_code = 0;
 
     portENTER_CRITICAL(&s_mux);
     changed = !s_has_pantry || (docked != s_docked);
+    newly_docked = docked && (!s_has_pantry || !s_docked);
     s_has_pantry = true;
     s_docked = docked;
     s_pantry_event_pending = (event != 0);
@@ -757,6 +897,10 @@ static void on_rx(lora_t *radio, const lora_packet_t *p, void *ctx)
     s_stock_red = red;
     s_stock_green = green;
     s_last_pantry_us = now;
+
+    if (!RING_DIAG_ONLY && newly_docked) {
+        s_rx_dock_servo_pending = true;
+    }
 
     if (!RING_DIAG_ONLY && (docked || event == 0)) {
         s_rx_pick_red = red;
@@ -766,11 +910,11 @@ static void on_rx(lora_t *radio, const lora_packet_t *p, void *ctx)
         s_rx_pick_pending = true;
     }
 
-    if (s_pending_cmd == CMD_MAIN1 || s_pending_cmd == CMD_MAIN2) {
-        uint8_t cmd = s_pending_cmd;
-        s_pending_cmd = CMD_NONE;
+    if (s_pending_cmd != 0) {
+        uint8_t code = s_pending_cmd;
+        s_pending_cmd = 0;
         if ((now - s_pending_cmd_us) <= (int64_t)MAIN_FRESH_MS * 1000 && !docked && event == 0) {
-            pending_drop_cmd = cmd;
+            pending_drop_code = code;
         }
     }
     s_reply_pending = true;
@@ -779,9 +923,9 @@ static void on_rx(lora_t *radio, const lora_packet_t *p, void *ctx)
     if (changed) {
         ESP_LOGI(TAG, "DOCK: %s (laporan Pantry)", docked ? "MENDARAT" : "LEPAS");
     }
-    if (pending_drop_cmd != CMD_NONE) {
-        if (xQueueSend(s_drop_queue, &pending_drop_cmd, 0) != pdTRUE) {
-            ESP_LOGW(TAG, "Antrean DROP ONE penuh, CMD diabaikan");
+    if (pending_drop_code != 0) {
+        if (xQueueSend(s_drop_queue, &pending_drop_code, 0) != pdTRUE) {
+            ESP_LOGW(TAG, "Antrean DROP penuh, CMD diabaikan");
         }
     }
     if (s_drop_task) xTaskNotifyGive(s_drop_task);
@@ -791,11 +935,21 @@ static void drop_task(void *arg)
 {
     (void)arg;
     for (;;) {
+        bool do_reset = false;
+        bool do_dock_default = false;
         bool do_pick = false;
         uint8_t p_red = 0, p_green = 0, p_event = 0, p_toggle = 0;
         bool do_reply = false;
 
         portENTER_CRITICAL(&s_mux);
+        if (s_reset_pending) {
+            s_reset_pending = false;
+            do_reset = true;
+        }
+        if (s_rx_dock_servo_pending) {
+            s_rx_dock_servo_pending = false;
+            do_dock_default = true;
+        }
         if (s_rx_pick_pending) {
             s_rx_pick_pending = false;
             do_pick = true;
@@ -810,7 +964,24 @@ static void drop_task(void *arg)
         }
         portEXIT_CRITICAL(&s_mux);
 
-        /* Wajib berurutan: update status/servo pick lebih dulu baru kirim ACK via LoRa */
+        if (do_reset) {
+            ESP_LOGW(TAG, "CMD_RESET_PRS diterima: reset servo & reboot Drone...");
+            xQueueReset(s_drop_queue);
+            if (DRONE_ACTUATOR_MODE) {
+                for (unsigned i = 0; i < SLOT_COUNT; ++i) {
+                    (void)servo_write(i, s_servo_cal[i].pick_us);
+                }
+                vTaskDelay(pdMS_TO_TICKS(150));
+                servo_stop_all();
+            }
+            vTaskDelay(pdMS_TO_TICKS(50));
+            esp_restart();
+        }
+
+        /* Saat baru dock, slot kosong ke DEFAULT dulu sebelum memproses event PICK */
+        if (do_dock_default) {
+            move_empty_slots_to_default_on_dock();
+        }
         if (do_pick) {
             handle_pick_event(p_red, p_green, p_event, p_toggle);
         }
@@ -818,16 +989,16 @@ static void drop_task(void *arg)
             reply_node5();
         }
 
-        uint8_t cmd;
-        while (xQueueReceive(s_drop_queue, &cmd, 0) == pdTRUE) {
-            start_drop(cmd);
+        uint8_t drop_code;
+        while (xQueueReceive(s_drop_queue, &drop_code, 0) == pdTRUE) {
+            start_drop(drop_code);
         }
         service_servo_returns();
 
         bool more_work = (uxQueueMessagesWaiting(s_drop_queue) > 0);
         if (!more_work) {
             portENTER_CRITICAL(&s_mux);
-            more_work = s_rx_pick_pending || s_reply_pending;
+            more_work = s_reset_pending || s_rx_dock_servo_pending || s_rx_pick_pending || s_reply_pending;
             portEXIT_CRITICAL(&s_mux);
         }
         if (!more_work) {
@@ -889,13 +1060,13 @@ void app_main(void)
                                             PIN_LORA_SCK, PIN_LORA_NSS,
                                             PIN_LORA_RST, PIN_LORA_DIO0);
     cfg.frequency_hz = LORA_FREQ_HZ;
-    cfg.sf = LORA_SF6;
-    cfg.bw = LORA_BW_500K;
+    cfg.sf = LORA_SF7;
+    cfg.bw = LORA_BW_250K;
     cfg.cr = LORA_CR_4_5;
-    cfg.preamble_len = 6;
+    cfg.preamble_len = 8;
     cfg.crc = true;
     cfg.keep_crc_error_packets = true; /* CRC rusak hanya dihitung, tidak diproses. */
-    cfg.header_mode = LORA_HEADER_IMPLICIT;
+    cfg.header_mode = LORA_HEADER_EXPLICIT;
     cfg.implicit_payload_len = PKT_LEN;
     cfg.ldro = LORA_LDRO_OFF;
     cfg.tx_power_mw = LORA_TX_POWER_MW;
@@ -915,7 +1086,7 @@ void app_main(void)
 
     ESP_ERROR_CHECK(lora_start_receive(s_radio, on_rx, NULL));
 
-    ESP_LOGI(TAG, "SIAP: Drone V5.6 RING-DIAG Node 5, ring 1->2->5->1, servo=%s, LoRa=%.0f mW",
+    ESP_LOGI(TAG, "SIAP: Drone V5.11 RING-STABLE Node 5, ring 1->2->5->1, servo=%s, SF7 BW250K %.0f mW",
              RING_DIAG_ONLY ? "OFF (DIAG)" : DRONE_ACTUATOR_MODE ? "UJI FISIK" : "VIRTUAL",
              (double)LORA_TX_POWER_MW);
     ESP_LOGI(TAG, "Mode Pantry merah/hijau; Ball/Cube menunggu PRS Ice/Oven");
