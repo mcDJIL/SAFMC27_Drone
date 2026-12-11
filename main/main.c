@@ -61,7 +61,7 @@ static const uint8_t s_node_id = NODE_DRONE;
 #define TX_ERROR_LOG_MS          10000
 #define SERVO_TASK_POLL_MS        5
 #define LORA_FREQ_HZ              433000000UL
-#define LORA_TX_POWER_MW          50.0f
+#define LORA_TX_POWER_MW          9.0f
 
 #define CMD_NONE                  0
 #define CMD_MAIN1                 1
@@ -214,10 +214,10 @@ typedef struct {
 
 static const servo_cal_t s_servo_cal[SLOT_COUNT] = {
     {1850, 1200, 2400},
-    {1050,  450, 1725},
-    {1250,  500, 1800},
-    {1200,  540, 1825},
-    {1275,  675, 1950},
+    {1050,  470, 1725},
+    {1250,  520, 1800},
+    {1200,  550, 1825},
+    {1275,  680, 1950},
     {1300,  580, 1925}
 };
 
